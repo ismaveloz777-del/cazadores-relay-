@@ -1,11 +1,30 @@
+const http = require("http");
 const { WebSocketServer } = require("ws");
-const port = process.env.PORT || 8080;
-const wss = new WebSocketServer({ port });
 
-// Salas activas: { "K7MP": { host: ws, guest: ws } }
+const port = process.env.PORT || 8080;
+
+// Servidor HTTP necesario para el health-check de Render (evita que cierre los WebSockets)
+const server = http.createServer((req, res) => {
+  res.writeHead(200, { "Content-Type": "text/plain" });
+  res.end("Cazadores Relay OK");
+});
+
+const wss = new WebSocketServer({ server });
 const rooms = new Map();
 
+// Latido cada 15s para mantener vivos los WebSockets en Render y redes móviles
+setInterval(() => {
+  wss.clients.forEach((ws) => {
+    if (ws.isAlive === false) return ws.terminate();
+    ws.isAlive = false;
+    ws.ping();
+  });
+}, 15000);
+
 wss.on("connection", (ws, req) => {
+  ws.isAlive = true;
+  ws.on("pong", () => { ws.isAlive = true; });
+
   const url = new URL(req.url, `http://localhost:${port}`);
   const code = (url.searchParams.get("room") || "").toUpperCase().trim();
   const role = url.searchParams.get("role") || "guest";
@@ -51,4 +70,6 @@ wss.on("connection", (ws, req) => {
   });
 });
 
-console.log("Cazadores Relay escuchando en puerto", port);
+server.listen(port, () => {
+  console.log("Cazadores Relay HTTP+WS activo en puerto", port);
+});
