@@ -1,82 +1,146 @@
 const http = require("http");
-const { WebSocketServer } = require("ws");
 
 const port = process.env.PORT || 8080;
-const server = http.createServer((req, res) => {
-  res.writeHead(200, { "Content-Type": "text/plain" });
-  res.end("Cazadores Relay OK");
-});
-
-const wss = new WebSocketServer({ server });
 const rooms = new Map();
 
+// Limpiar salas inactivas cada 30 segundos
 setInterval(() => {
-  wss.clients.forEach((ws) => {
-    if (ws.isAlive === false) return ws.terminate();
-    ws.isAlive = false;
-    ws.ping();
+  const now = Date.now();
+  for (const [code, r] of rooms.entries()) {
+    if (now - r.updatedAt > 90000) {
+      rooms.delete(code);
+    }
+  }
+}, 30000);
+
+function sendJson(res, statusCode, obj) {
+  const body = JSON.stringify(obj);
+  res.writeHead(statusCode, {
+    "Content-Type": "application/json",
+    "Access-Control-Allow-Origin": "*",
+    "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+    "Access-Control-Allow-Headers": "Content-Type"
   });
-}, 15000);
+  res.end(body);
+}
 
-wss.on("connection", (ws) => {
-  ws.isAlive = true;
-  ws.on("pong", () => { ws.isAlive = true; });
-  ws.roomCode = "";
-  ws.role = "";
+const server = http.createServer((req, res) => {
+  if (req.method === "OPTIONS") {
+    res.writeHead(204, {
+      "Access-Control-Allow-Origin": "*",
+      "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+      "Access-Control-Allow-Headers": "Content-Type"
+    });
+    return res.end();
+  }
 
-  ws.on("message", (data, isBinary) => {
-    if (!isBinary) {
+  if (req.method === "GET") {
+    return sendJson(res, 200, { ok: true, service: "Cazadores HTTP Relay", rooms: rooms.size });
+  }
+
+  if (req.method === "POST" && req.url === "/sync") {
+    let raw = "";
+    req.on("data", (chunk) => {
+      raw += chunk;
+      if (raw.length > 65536) req.destroy();
+    });
+
+    req.on("end", () => {
       try {
-        const msg = JSON.parse(data.toString());
-        if (msg.type === "host" && msg.room) {
-          const code = String(msg.room).toUpperCase().trim();
-          ws.roomCode = code;
-          ws.role = "host";
-          rooms.set(code, { host: ws, guest: null });
-          ws.send(JSON.stringify({ type: "hosted", room: code }));
-          return;
+        const msg = JSON.parse(raw || "{}");
+        const action = String(msg.action || "");
+        const code = String(msg.room || "").toUpperCase().trim();
+
+        if (!code || code.length < 3) {
+          return sendJson(res, 400, { ok: false, error: "Codigo de sala invalido" });
         }
-        if (msg.type === "join" && msg.room) {
-          const code = String(msg.room).toUpperCase().trim();
-          const r = rooms.get(code);
-          if (!r || !r.host || r.host.readyState !== 1) {
-            ws.send(JSON.stringify({ type: "error", msg: "Sala no encontrada" }));
-            ws.close();
-            return;
+
+        if (action === "host") {
+          rooms.set(code, {
+            hostState: msg.state || null,
+            guestState: null,
+            hostEvents: [],
+            guestEvents: [],
+            guestJoined: false,
+            updatedAt: Date.now()
+          });
+          return sendJson(res, 200, { ok: true, role: "host", room: code });
+        }
+
+        const r = rooms.get(code);
+        if (!r) {
+          return sendJson(res, 404, { ok: false, error: "Sala no encontrada o expirada" });
+        }
+
+        r.updatedAt = Date.now();
+
+        if (action === "join") {
+          r.guestJoined = true;
+          r.guestState = msg.state || null;
+          return sendJson(res, 200, {
+            ok: true,
+            role: "guest",
+            room: code,
+            peerJoined: true,
+            peerState: r.hostState
+          });
+        }
+
+        if (action === "sync") {
+          const role = String(msg.role || "");
+          const incomingEvents = Array.isArray(msg.events) ? msg.events : [];
+
+          if (role === "host") {
+            if (msg.state) r.hostState = msg.state;
+            if (incomingEvents.length > 0) {
+              r.hostEvents.push(...incomingEvents);
+              if (r.hostEvents.length > 40) r.hostEvents.splice(0, r.hostEvents.length - 40);
+            }
+            const outEvents = r.guestEvents.splice(0, r.guestEvents.length);
+            return sendJson(res, 200, {
+              ok: true,
+              peerJoined: r.guestJoined,
+              peerState: r.guestState,
+              events: outEvents
+            });
+          } else if (role === "guest") {
+            if (msg.state) r.guestState = msg.state;
+            if (incomingEvents.length > 0) {
+              r.guestEvents.push(...incomingEvents);
+              if (r.guestEvents.length > 40) r.guestEvents.splice(0, r.guestEvents.length - 40);
+            }
+            const outEvents = r.hostEvents.splice(0, r.hostEvents.length);
+            return sendJson(res, 200, {
+              ok: true,
+              peerJoined: true,
+              peerState: r.hostState,
+              events: outEvents
+            });
           }
-          ws.roomCode = code;
-          ws.role = "guest";
-          r.guest = ws;
-          r.host.send(JSON.stringify({ type: "peer_joined" }));
-          ws.send(JSON.stringify({ type: "joined", room: code }));
-          return;
         }
-      } catch (_) {}
-    }
 
-    const r = rooms.get(ws.roomCode);
-    if (!r) return;
-    const target = (ws === r.host) ? r.guest : r.host;
-    if (target && target.readyState === 1) {
-      target.send(data, { binary: isBinary });
-    }
-  });
+        if (action === "leave") {
+          const role = String(msg.role || "");
+          if (role === "host") {
+            rooms.delete(code);
+          } else if (role === "guest") {
+            r.guestJoined = false;
+            r.guestState = null;
+          }
+          return sendJson(res, 200, { ok: true });
+        }
 
-  ws.on("close", () => {
-    const r = rooms.get(ws.roomCode);
-    if (!r) return;
-    if (ws === r.host) {
-      if (r.guest && r.guest.readyState === 1) r.guest.close();
-      rooms.delete(ws.roomCode);
-    } else if (ws === r.guest) {
-      r.guest = null;
-      if (r.host && r.host.readyState === 1) {
-        r.host.send(JSON.stringify({ type: "peer_left" }));
+        return sendJson(res, 400, { ok: false, error: "Accion desconocida" });
+      } catch (e) {
+        return sendJson(res, 400, { ok: false, error: "JSON invalido" });
       }
-    }
-  });
+    });
+    return;
+  }
+
+  sendJson(res, 404, { ok: false, error: "Ruta no encontrada" });
 });
 
 server.listen(port, () => {
-  console.log("Cazadores Relay HTTP+WS activo en puerto", port);
+  console.log("Cazadores HTTP Relay activo en puerto", port);
 });
